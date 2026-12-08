@@ -1,0 +1,226 @@
+{
+  "id": "wf-error-dlq-handler",
+  "name": "03 - Global Error Trigger & Postgres DLQ",
+  "active": true,
+  "settings": {
+    "executionOrder": "v1"
+  },
+  "nodes": [
+    {
+      "id": "err-trigger-1",
+      "name": "Error Trigger",
+      "type": "n8n-nodes-base.errorTrigger",
+      "typeVersion": 1,
+      "position": [220, 260],
+      "parameters": {}
+    },
+    {
+      "id": "err-norm-2",
+      "name": "Normalize Error Payload",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [460, 260],
+      "parameters": {
+        "mode": "runOnceForAllItems",
+        "jsCode": "const raw = $input.first()?.json || {};\nconst exec = raw.execution || {};\nconst wf = raw.workflow || {};\nconst err = exec.error || raw.error || {};\n\nconst normalized = {\n  workflow_id: String(wf.id || 'unknown'),\n  workflow_name: String(wf.name || 'unknown'),\n  execution_id: String(exec.id || ''),\n  failed_node: String(exec.lastNodeExecuted || err.node?.name || 'unknown'),\n  error_message: String(err.message || err.description || 'Unhandled workflow error').slice(0, 2000),\n  payload_json: JSON.stringify({\n    mode: exec.mode || null,\n    url: exec.url || null,\n    error_name: err.name || null,\n    timestamp: new Date().toISOString()\n  }),\n  has_telegram: Boolean($env.TELEGRAM_BOT_TOKEN && $env.TELEGRAM_CHAT_ID)\n};\n\nreturn [{ json: normalized }];"
+      }
+    },
+    {
+      "id": "err-pg-3",
+      "name": "Insert Into Postgres DLQ",
+      "type": "n8n-nodes-base.postgres",
+      "typeVersion": 2.5,
+      "position": [720, 260],
+      "credentials": {
+        "postgres": {
+          "id": "pg-automation-cred",
+          "name": "Postgres Automation DB"
+        }
+      },
+      "parameters": {
+        "operation": "executeQuery",
+        "query": "INSERT INTO automation.dlq_events (workflow_id, workflow_name, execution_id, failed_node, error_message, payload)\nVALUES ($1, $2, $3, $4, $5, $6::jsonb)\nRETURNING id, workflow_name, failed_node, status, retry_count;",
+        "options": {
+          "queryReplacement": "={{ [$json.workflow_id, $json.workflow_name, $json.execution_id, $json.failed_node, $json.error_message, $json.payload_json] }}"
+        }
+      }
+    },
+    {
+      "id": "err-if-tg-4",
+      "name": "Telegram Configured?",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2.2,
+      "position": [960, 260],
+      "parameters": {
+        "conditions": {
+          "options": {
+            "caseSensitive": true,
+            "leftValue": "",
+            "typeValidation": "strict"
+          },
+          "conditions": [
+            {
+              "id": "cond-tg",
+              "leftValue": "={{ $('Normalize Error Payload').first().json.has_telegram }}",
+              "rightValue": true,
+              "operator": {
+                "type": "boolean",
+                "operation": "equals"
+              }
+            }
+          ],
+          "combinator": "and"
+        }
+      }
+    },
+    {
+      "id": "err-tg-5",
+      "name": "Send Telegram Alert",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [1220, 180],
+      "retryOnFail": true,
+      "maxTries": 3,
+      "waitBetweenTries": 1000,
+      "parameters": {
+        "method": "POST",
+        "url": "={{ 'https://api.telegram.org/bot' + $env.TELEGRAM_BOT_TOKEN + '/sendMessage' }}",
+        "sendBody": true,
+        "specifyBody": "json",
+        "jsonBody": "={{ JSON.stringify({ chat_id: $env.TELEGRAM_CHAT_ID, text: '[n8n DLQ #' + $json.id + '] Workflow: ' + $json.workflow_name + '\\nNode: ' + $json.failed_node + '\\nError: ' + $('Normalize Error Payload').first().json.error_message }) }}"
+      }
+    },
+    {
+      "id": "dlq-wh-10",
+      "name": "DLQ Replay Webhook",
+      "type": "n8n-nodes-base.webhook",
+      "typeVersion": 2,
+      "webhookId": "wh-dlq-replay-03",
+      "position": [220, 560],
+      "parameters": {
+        "path": "dlq-replay",
+        "httpMethod": "POST",
+        "responseMode": "responseNode",
+        "options": {}
+      }
+    },
+    {
+      "id": "dlq-auth-11",
+      "name": "Verify Replay Secret",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2.2,
+      "position": [460, 560],
+      "parameters": {
+        "conditions": {
+          "options": {
+            "caseSensitive": true,
+            "leftValue": "",
+            "typeValidation": "strict"
+          },
+          "conditions": [
+            {
+              "id": "cond-replay-secret",
+              "leftValue": "={{ $json.headers['x-webhook-secret'] || '' }}",
+              "rightValue": "={{ $env.WEBHOOK_SECRET }}",
+              "operator": {
+                "type": "string",
+                "operation": "equals"
+              }
+            }
+          ],
+          "combinator": "and"
+        }
+      }
+    },
+    {
+      "id": "dlq-unauth-12",
+      "name": "Respond 401 Unauthorized",
+      "type": "n8n-nodes-base.respondToWebhook",
+      "typeVersion": 1.1,
+      "position": [720, 700],
+      "parameters": {
+        "respondWith": "json",
+        "responseBody": "={\"status\":\"error\",\"message\":\"Unauthorized\"}",
+        "options": {
+          "responseCode": 401
+        }
+      }
+    },
+    {
+      "id": "dlq-replay-pg-13",
+      "name": "Mark Pending DLQ Replayed",
+      "type": "n8n-nodes-base.postgres",
+      "typeVersion": 2.5,
+      "alwaysOutputData": true,
+      "position": [720, 500],
+      "credentials": {
+        "postgres": {
+          "id": "pg-automation-cred",
+          "name": "Postgres Automation DB"
+        }
+      },
+      "parameters": {
+        "operation": "executeQuery",
+        "query": "WITH batch AS (\n  SELECT id, retry_count, max_retries\n  FROM automation.dlq_events\n  WHERE status = 'pending' AND retry_count < max_retries\n  ORDER BY id ASC\n  LIMIT 10\n)\nUPDATE automation.dlq_events d\nSET retry_count = d.retry_count + 1,\n    replayed_at = NOW(),\n    status = CASE WHEN d.retry_count + 1 >= d.max_retries THEN 'dead' ELSE 'replayed' END\nFROM batch\nWHERE d.id = batch.id\nRETURNING d.id, d.workflow_name, d.failed_node, d.status, d.retry_count;",
+        "options": {}
+      }
+    },
+    {
+      "id": "dlq-fmt-14",
+      "name": "Format Replay Summary",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [960, 500],
+      "parameters": {
+        "mode": "runOnceForAllItems",
+        "jsCode": "const rows = $input.all().map(i => i.json).filter(r => r && r.id);\nreturn [{ json: { status: 'ok', replayed_count: rows.length, events: rows } }];"
+      }
+    },
+    {
+      "id": "dlq-resp-15",
+      "name": "Respond Replay Summary",
+      "type": "n8n-nodes-base.respondToWebhook",
+      "typeVersion": 1.1,
+      "position": [1220, 500],
+      "parameters": {
+        "respondWith": "json",
+        "responseBody": "={{ JSON.stringify($json) }}",
+        "options": {
+          "responseCode": 200
+        }
+      }
+    }
+  ],
+  "connections": {
+    "Error Trigger": {
+      "main": [[{ "node": "Normalize Error Payload", "type": "main", "index": 0 }]]
+    },
+    "Normalize Error Payload": {
+      "main": [[{ "node": "Insert Into Postgres DLQ", "type": "main", "index": 0 }]]
+    },
+    "Insert Into Postgres DLQ": {
+      "main": [[{ "node": "Telegram Configured?", "type": "main", "index": 0 }]]
+    },
+    "Telegram Configured?": {
+      "main": [
+        [{ "node": "Send Telegram Alert", "type": "main", "index": 0 }],
+        []
+      ]
+    },
+    "DLQ Replay Webhook": {
+      "main": [[{ "node": "Verify Replay Secret", "type": "main", "index": 0 }]]
+    },
+    "Verify Replay Secret": {
+      "main": [
+        [{ "node": "Mark Pending DLQ Replayed", "type": "main", "index": 0 }],
+        [{ "node": "Respond 401 Unauthorized", "type": "main", "index": 0 }]
+      ]
+    },
+    "Mark Pending DLQ Replayed": {
+      "main": [[{ "node": "Format Replay Summary", "type": "main", "index": 0 }]]
+    },
+    "Format Replay Summary": {
+      "main": [[{ "node": "Respond Replay Summary", "type": "main", "index": 0 }]]
+    }
+  }
+}

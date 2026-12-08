@@ -1,0 +1,504 @@
+{
+  "id": "wf-triage-rag-agent",
+  "name": "02 - Enterprise RAG Triage & PII-Safe Governance",
+  "active": true,
+  "settings": {
+    "executionOrder": "v1",
+    "errorWorkflow": "wf-error-dlq-handler"
+  },
+  "nodes": [
+    {
+      "id": "tri-wh-1",
+      "name": "Triage Webhook",
+      "type": "n8n-nodes-base.webhook",
+      "typeVersion": 2,
+      "webhookId": "wh-triage-rag-02",
+      "position": [160, 320],
+      "parameters": {
+        "path": "triage",
+        "httpMethod": "POST",
+        "responseMode": "responseNode",
+        "options": {}
+      }
+    },
+    {
+      "id": "tri-auth-2",
+      "name": "Verify Webhook Secret",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2.2,
+      "position": [380, 320],
+      "parameters": {
+        "conditions": {
+          "options": {
+            "caseSensitive": true,
+            "leftValue": "",
+            "typeValidation": "strict"
+          },
+          "conditions": [
+            {
+              "id": "cond-tri-secret",
+              "leftValue": "={{ $json.headers['x-webhook-secret'] || '' }}",
+              "rightValue": "={{ $env.WEBHOOK_SECRET }}",
+              "operator": {
+                "type": "string",
+                "operation": "equals"
+              }
+            }
+          ],
+          "combinator": "and"
+        }
+      }
+    },
+    {
+      "id": "tri-401-3",
+      "name": "Respond 401",
+      "type": "n8n-nodes-base.respondToWebhook",
+      "typeVersion": 1.1,
+      "position": [620, 520],
+      "parameters": {
+        "respondWith": "json",
+        "responseBody": "={\"status\":\"error\",\"message\":\"Unauthorized\"}",
+        "options": {
+          "responseCode": 401
+        }
+      }
+    },
+    {
+      "id": "tri-pii-4",
+      "name": "Normalize & Mask PII",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [620, 280],
+      "parameters": {
+        "mode": "runOnceForAllItems",
+        "jsCode": "const crypto = require('crypto');\nconst body = $input.first()?.json?.body || {};\n\nif (body.simulate_error === true) {\n  throw new Error('Simulated downstream failure for Error Trigger / DLQ verification');\n}\n\nconst eventId = String(body.event_id || '').trim();\nconst rawText = String(body.text || '').trim();\nif (!eventId || !rawText) {\n  throw new Error('Missing required fields: event_id and text');\n}\n\nlet masked = rawText;\nlet piiCount = 0;\n\nconst rules = [\n  { regex: /\\b(?:\\d[ -]*?){16}\\b/g, token: '[REDACTED_CARD]' },\n  { regex: /[a-zA-Z0-9._%+-]+@[a-zA-Z0-9.-]+\\.[a-zA-Z]{2,}/g, token: '[REDACTED_EMAIL]' },\n  { regex: /(?:\\+375|\\+7|8)[\\s\\-()]*(?:\\d[\\s\\-()]*){9,10}/g, token: '[REDACTED_PHONE]' },\n  { regex: /\\b(?:[A-Z]{2}\\d{7}|\\d{7}[A-Z]\\d{3}[A-Z]{2}\\d)\\b/g, token: '[REDACTED_ID]' }\n];\n\nfor (const r of rules) {\n  masked = masked.replace(r.regex, () => {\n    piiCount += 1;\n    return r.token;\n  });\n}\n\nconst payloadHash = crypto.createHash('sha256').update(eventId + ':' + rawText).digest('hex');\n\nreturn [{\n  json: {\n    event_id: eventId,\n    source: String(body.source || 'portal'),\n    category_filter: body.category_filter ? String(body.category_filter) : null,\n    masked_text: masked,\n    pii_redacted_count: piiCount,\n    payload_hash: payloadHash,\n    started_at_ms: Date.now()\n  }\n}];"
+      }
+    },
+    {
+      "id": "tri-idem-5",
+      "name": "Idempotency Gate (Postgres)",
+      "type": "n8n-nodes-base.postgres",
+      "typeVersion": 2.5,
+      "alwaysOutputData": true,
+      "position": [860, 280],
+      "credentials": {
+        "postgres": {
+          "id": "pg-automation-cred",
+          "name": "Postgres Automation DB"
+        }
+      },
+      "parameters": {
+        "operation": "executeQuery",
+        "query": "INSERT INTO automation.processed_events (event_id, source, payload_hash, status)\nVALUES ($1, $2, $3, 'processing')\nON CONFLICT (event_id) DO NOTHING\nRETURNING event_id;",
+        "options": {
+          "queryReplacement": "={{ [$json.event_id, $json.source, $json.payload_hash] }}"
+        }
+      }
+    },
+    {
+      "id": "tri-isnew-6",
+      "name": "Is New Event?",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2.2,
+      "position": [1100, 280],
+      "parameters": {
+        "conditions": {
+          "options": {
+            "caseSensitive": true,
+            "leftValue": "",
+            "typeValidation": "strict"
+          },
+          "conditions": [
+            {
+              "id": "cond-is-new",
+              "leftValue": "={{ Boolean($json.event_id) }}",
+              "rightValue": true,
+              "operator": {
+                "type": "boolean",
+                "operation": "equals"
+              }
+            }
+          ],
+          "combinator": "and"
+        }
+      }
+    },
+    {
+      "id": "tri-dup-7",
+      "name": "Respond Duplicate",
+      "type": "n8n-nodes-base.respondToWebhook",
+      "typeVersion": 1.1,
+      "position": [1340, 480],
+      "parameters": {
+        "respondWith": "json",
+        "responseBody": "={{ JSON.stringify({ status: 'duplicate', event_id: $('Normalize & Mask PII').first().json.event_id, message: 'Event already processed (idempotency gate)' }) }}",
+        "options": {
+          "responseCode": 200
+        }
+      }
+    },
+    {
+      "id": "tri-emb-8",
+      "name": "Embed Masked Query",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [1340, 240],
+      "retryOnFail": true,
+      "maxTries": 3,
+      "waitBetweenTries": 1000,
+      "parameters": {
+        "method": "POST",
+        "url": "={{ $env.LLM_BASE_URL + '/embeddings' }}",
+        "sendHeaders": true,
+        "headerParameters": {
+          "parameters": [
+            { "name": "Authorization", "value": "={{ 'Bearer ' + $env.LLM_API_KEY }}" },
+            { "name": "Content-Type", "value": "application/json" }
+          ]
+        },
+        "sendBody": true,
+        "specifyBody": "json",
+        "jsonBody": "={{ JSON.stringify({ model: $env.EMBEDDING_MODEL, input: $('Normalize & Mask PII').first().json.masked_text }) }}"
+      }
+    },
+    {
+      "id": "tri-qdr-9",
+      "name": "Qdrant Semantic Search",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [1580, 240],
+      "retryOnFail": true,
+      "maxTries": 3,
+      "waitBetweenTries": 1000,
+      "parameters": {
+        "method": "POST",
+        "url": "={{ $env.QDRANT_URL + '/collections/' + $env.QDRANT_COLLECTION + '/points/search' }}",
+        "sendBody": true,
+        "specifyBody": "json",
+        "jsonBody": "={{ JSON.stringify({ vector: $json.data[0].embedding, limit: 4, score_threshold: 0.25, with_payload: true, ...($('Normalize & Mask PII').first().json.category_filter ? { filter: { must: [{ key: 'category', match: { value: $('Normalize & Mask PII').first().json.category_filter } }] } } : {}) }) }}"
+      }
+    },
+    {
+      "id": "tri-prompt-10",
+      "name": "Build RAG Prompt",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [1820, 240],
+      "parameters": {
+        "mode": "runOnceForAllItems",
+        "jsCode": "const req = $('Normalize & Mask PII').first().json;\nconst hits = $input.first()?.json?.result || [];\nconst topScore = hits.length > 0 ? Number(hits[0].score.toFixed(4)) : 0;\n\nconst contextBlocks = hits.map((h, i) => {\n  const p = h.payload || {};\n  return `[${p.doc_id}#${p.chunk_index} | category=${p.category} | score=${h.score.toFixed(3)}]\\n${p.text}`;\n}).join('\\n\\n---\\n\\n');\n\nconst systemPrompt = [\n  'You are an Enterprise Data Governance & DWH Support Triage Agent for a bank.',\n  'Answer strictly based on the provided corporate policy excerpts. Never invent SLA numbers or approvals.',\n  'Return ONLY a valid JSON object (no markdown fences) with exact keys:',\n  '{',\n  '  \"category\": \"dwh_access | pii_security | data_quality_sla | bi_onboarding | unknown\",',\n  '  \"priority\": \"P1 | P2 | P3\",',\n  '  \"confidence\": 0.0 to 1.0,',\n  '  \"needs_escalation\": true or false,',\n  '  \"escalation_reason\": \"string or null\",',\n  '  \"answer\": \"concise Russian answer with concrete steps and SLA from policies\",',\n  '  \"citations\": [\"REG-DWH-001\"]',\n  '}',\n  'Rules:',\n  '- Set priority=P1 and needs_escalation=true for any PII leak, Restricted/PII access, or regulatory reporting (НБ РБ) failure.',\n  '- If context does not cover the request, set confidence <= 0.4 and needs_escalation=true.'\n].join('\\n');\n\nconst userPrompt = `Incoming request (PII masked count: ${req.pii_redacted_count}):\\n${req.masked_text}\\n\\nRetrieved corporate policies:\\n${contextBlocks || '(no matching policies found)'}`;\n\nreturn [{\n  json: {\n    system_prompt: systemPrompt,\n    user_prompt: userPrompt,\n    rag_hits: hits.length,\n    rag_top_score: topScore\n  }\n}];"
+      }
+    },
+    {
+      "id": "tri-llm-11",
+      "name": "LLM Primary Triage",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [2060, 240],
+      "retryOnFail": true,
+      "maxTries": 3,
+      "waitBetweenTries": 1500,
+      "parameters": {
+        "method": "POST",
+        "url": "={{ $env.LLM_BASE_URL + '/chat/completions' }}",
+        "sendHeaders": true,
+        "headerParameters": {
+          "parameters": [
+            { "name": "Authorization", "value": "={{ 'Bearer ' + $env.LLM_API_KEY }}" },
+            { "name": "Content-Type", "value": "application/json" }
+          ]
+        },
+        "sendBody": true,
+        "specifyBody": "json",
+        "jsonBody": "={{ JSON.stringify({ model: $env.LLM_MODEL, temperature: 0.1, max_tokens: 700, reasoning: { enabled: false }, response_format: { type: 'json_object' }, messages: [{ role: 'system', content: $json.system_prompt }, { role: 'user', content: $json.user_prompt }] }) }}"
+      }
+    },
+    {
+      "id": "tri-val-12",
+      "name": "Validate JSON Schema",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [2300, 240],
+      "parameters": {
+        "mode": "runOnceForAllItems",
+        "jsCode": "const resp = $input.first()?.json || {};\nconst rawContent = resp.choices?.[0]?.message?.content || '';\nconst usage = resp.usage || {};\nconst modelUsed = resp.model || $env.LLM_MODEL;\n\nfunction parseAndValidate(text) {\n  const cleaned = String(text).replace(/^```(?:json)?\\s*/i, '').replace(/\\s*```$/i, '').trim();\n  const obj = JSON.parse(cleaned);\n  const validPriorities = ['P1', 'P2', 'P3'];\n  if (!validPriorities.includes(obj.priority)) throw new Error('Invalid priority: ' + obj.priority);\n  if (typeof obj.confidence !== 'number' || obj.confidence < 0 || obj.confidence > 1) throw new Error('Invalid confidence');\n  if (typeof obj.answer !== 'string' || !obj.answer.trim()) throw new Error('Empty answer');\n  if (!Array.isArray(obj.citations)) obj.citations = [];\n  return obj;\n}\n\nconst promptTokens = Number(usage.prompt_tokens || 0);\nconst completionTokens = Number(usage.completion_tokens || 0);\nconst costUsd = typeof usage.cost === 'number'\n  ? usage.cost\n  : Number(((promptTokens * 0.14 + completionTokens * 0.28) / 1_000_000).toFixed(8));\n\ntry {\n  const parsed = parseAndValidate(rawContent);\n  return [{\n    json: {\n      valid: true,\n      retry_used: false,\n      parsed,\n      model: modelUsed,\n      prompt_tokens: promptTokens,\n      completion_tokens: completionTokens,\n      cost_usd: costUsd\n    }\n  }];\n} catch (err) {\n  return [{\n    json: {\n      valid: false,\n      validation_error: err.message,\n      raw_content: rawContent,\n      model: modelUsed,\n      prompt_tokens: promptTokens,\n      completion_tokens: completionTokens,\n      cost_usd: costUsd\n    }\n  }];\n}"
+      }
+    },
+    {
+      "id": "tri-ifval-13",
+      "name": "JSON Valid?",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2.2,
+      "position": [2540, 240],
+      "parameters": {
+        "conditions": {
+          "options": {
+            "caseSensitive": true,
+            "leftValue": "",
+            "typeValidation": "strict"
+          },
+          "conditions": [
+            {
+              "id": "cond-json-valid",
+              "leftValue": "={{ $json.valid }}",
+              "rightValue": true,
+              "operator": {
+                "type": "boolean",
+                "operation": "equals"
+              }
+            }
+          ],
+          "combinator": "and"
+        }
+      }
+    },
+    {
+      "id": "tri-repair-14",
+      "name": "LLM Fallback Repair",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [2780, 420],
+      "retryOnFail": true,
+      "maxTries": 2,
+      "waitBetweenTries": 1000,
+      "parameters": {
+        "method": "POST",
+        "url": "={{ $env.LLM_BASE_URL + '/chat/completions' }}",
+        "sendHeaders": true,
+        "headerParameters": {
+          "parameters": [
+            { "name": "Authorization", "value": "={{ 'Bearer ' + $env.LLM_API_KEY }}" },
+            { "name": "Content-Type", "value": "application/json" }
+          ]
+        },
+        "sendBody": true,
+        "specifyBody": "json",
+        "jsonBody": "={{ JSON.stringify({ model: $env.LLM_FALLBACK_MODEL, temperature: 0, max_tokens: 700, response_format: { type: 'json_object' }, messages: [{ role: 'system', content: 'Fix the JSON below to strictly match keys: category, priority (P1|P2|P3), confidence (0..1), needs_escalation (bool), escalation_reason, answer, citations (array).' }, { role: 'user', content: 'Validation error: ' + $json.validation_error + '\\nRaw output: ' + $json.raw_content }] }) }}"
+      }
+    },
+    {
+      "id": "tri-parse-rep-15",
+      "name": "Parse Repaired JSON",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [3020, 420],
+      "parameters": {
+        "mode": "runOnceForAllItems",
+        "jsCode": "const prev = $('Validate JSON Schema').first().json;\nconst resp = $input.first()?.json || {};\nconst raw = resp.choices?.[0]?.message?.content || '{}';\nconst cleaned = String(raw).replace(/^```(?:json)?\\s*/i, '').replace(/\\s*```$/i, '').trim();\nconst parsed = JSON.parse(cleaned);\nconst usage = resp.usage || {};\nconst extraCost = typeof usage.cost === 'number' ? usage.cost : 0;\n\nreturn [{\n  json: {\n    valid: true,\n    retry_used: true,\n    parsed,\n    model: resp.model || $env.LLM_FALLBACK_MODEL,\n    prompt_tokens: prev.prompt_tokens + Number(usage.prompt_tokens || 0),\n    completion_tokens: prev.completion_tokens + Number(usage.completion_tokens || 0),\n    cost_usd: Number((prev.cost_usd + extraCost).toFixed(8))\n  }\n}];"
+      }
+    },
+    {
+      "id": "tri-decide-16",
+      "name": "Apply Policy Guardrails",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [3260, 240],
+      "parameters": {
+        "mode": "runOnceForAllItems",
+        "jsCode": "const req = $('Normalize & Mask PII').first().json;\nconst rag = $('Build RAG Prompt').first().json;\nconst llm = $input.first().json;\nconst p = llm.parsed;\n\n// Deterministic governance guardrails override LLM optimism\nlet decision = 'auto_resolve';\nif (p.priority === 'P1' || p.needs_escalation === true) {\n  decision = 'escalate_l2';\n} else if (Number(p.confidence) < 0.75 || rag.rag_hits === 0) {\n  decision = 'human_review';\n}\n\nconst latencyMs = Date.now() - Number(req.started_at_ms || Date.now());\n\nreturn [{\n  json: {\n    event_id: req.event_id,\n    execution_id: String($execution.id || ''),\n    category: String(p.category || 'unknown'),\n    priority: String(p.priority || 'P3'),\n    decision,\n    confidence: Number(Number(p.confidence).toFixed(3)),\n    escalation_reason: p.escalation_reason || null,\n    answer: p.answer,\n    citations: p.citations || [],\n    citations_json: JSON.stringify(p.citations || []),\n    pii_redacted_count: req.pii_redacted_count,\n    rag_hits: rag.rag_hits,\n    rag_top_score: rag.rag_top_score,\n    model: llm.model,\n    prompt_tokens: llm.prompt_tokens,\n    completion_tokens: llm.completion_tokens,\n    cost_usd: llm.cost_usd,\n    latency_ms: latencyMs,\n    retry_used: Boolean(llm.retry_used)\n  }\n}];"
+      }
+    },
+    {
+      "id": "tri-switch-17",
+      "name": "Route By Decision",
+      "type": "n8n-nodes-base.switch",
+      "typeVersion": 3.2,
+      "position": [3500, 240],
+      "parameters": {
+        "mode": "rules",
+        "rules": {
+          "values": [
+            {
+              "conditions": {
+                "options": { "caseSensitive": true, "leftValue": "", "typeValidation": "strict" },
+                "conditions": [
+                  {
+                    "id": "sw-auto",
+                    "leftValue": "={{ $json.decision }}",
+                    "rightValue": "auto_resolve",
+                    "operator": { "type": "string", "operation": "equals" }
+                  }
+                ],
+                "combinator": "and"
+              },
+              "renameOutput": true,
+              "outputKey": "auto_resolve"
+            },
+            {
+              "conditions": {
+                "options": { "caseSensitive": true, "leftValue": "", "typeValidation": "strict" },
+                "conditions": [
+                  {
+                    "id": "sw-hitl",
+                    "leftValue": "={{ $json.decision }}",
+                    "rightValue": "human_review",
+                    "operator": { "type": "string", "operation": "equals" }
+                  }
+                ],
+                "combinator": "and"
+              },
+              "renameOutput": true,
+              "outputKey": "human_review"
+            },
+            {
+              "conditions": {
+                "options": { "caseSensitive": true, "leftValue": "", "typeValidation": "strict" },
+                "conditions": [
+                  {
+                    "id": "sw-esc",
+                    "leftValue": "={{ $json.decision }}",
+                    "rightValue": "escalate_l2",
+                    "operator": { "type": "string", "operation": "equals" }
+                  }
+                ],
+                "combinator": "and"
+              },
+              "renameOutput": true,
+              "outputKey": "escalate_l2"
+            }
+          ]
+        },
+        "options": {}
+      }
+    },
+    {
+      "id": "tri-act-auto-18",
+      "name": "Action: Auto Resolve",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [3760, 100],
+      "parameters": {
+        "mode": "runOnceForEachItem",
+        "jsCode": "return { json: { ...$json, route_action: 'sent_auto_reply' } };"
+      }
+    },
+    {
+      "id": "tri-act-hitl-19",
+      "name": "Action: Queue HITL Review",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [3760, 240],
+      "parameters": {
+        "mode": "runOnceForEachItem",
+        "jsCode": "return { json: { ...$json, route_action: 'queued_for_data_steward_approval' } };"
+      }
+    },
+    {
+      "id": "tri-act-esc-20",
+      "name": "Action: Escalate L2 & InfoSec",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [3760, 380],
+      "parameters": {
+        "mode": "runOnceForEachItem",
+        "jsCode": "return { json: { ...$json, route_action: 'paged_l2_and_infosec' } };"
+      }
+    },
+    {
+      "id": "tri-audit-21",
+      "name": "Write Audit & Cost Ledger",
+      "type": "n8n-nodes-base.postgres",
+      "typeVersion": 2.5,
+      "position": [4020, 240],
+      "credentials": {
+        "postgres": {
+          "id": "pg-automation-cred",
+          "name": "Postgres Automation DB"
+        }
+      },
+      "parameters": {
+        "operation": "executeQuery",
+        "query": "WITH upd AS (\n  UPDATE automation.processed_events\n  SET status = 'completed', decision = $5, completed_at = NOW()\n  WHERE event_id = $1\n)\nINSERT INTO automation.audit_runs (\n  event_id, execution_id, category, priority, decision, confidence,\n  pii_redacted_count, rag_hits, rag_top_score, model,\n  prompt_tokens, completion_tokens, cost_usd, latency_ms, retry_used, citations\n)\nVALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16::jsonb)\nRETURNING id AS audit_id;",
+        "options": {
+          "queryReplacement": "={{ [$json.event_id, $json.execution_id, $json.category, $json.priority, $json.decision, $json.confidence, $json.pii_redacted_count, $json.rag_hits, $json.rag_top_score, $json.model, $json.prompt_tokens, $json.completion_tokens, $json.cost_usd, $json.latency_ms, $json.retry_used, $json.citations_json] }}"
+        }
+      }
+    },
+    {
+      "id": "tri-resp-22",
+      "name": "Respond Triage Result",
+      "type": "n8n-nodes-base.respondToWebhook",
+      "typeVersion": 1.1,
+      "position": [4260, 240],
+      "parameters": {
+        "respondWith": "json",
+        "responseBody": "={{ JSON.stringify({ status: 'ok', audit_id: $json.audit_id, ...$('Apply Policy Guardrails').first().json, citations_json: undefined, route_action: $('Apply Policy Guardrails').first().json.decision === 'auto_resolve' ? 'sent_auto_reply' : ($('Apply Policy Guardrails').first().json.decision === 'human_review' ? 'queued_for_data_steward_approval' : 'paged_l2_and_infosec') }) }}",
+        "options": {
+          "responseCode": 200
+        }
+      }
+    }
+  ],
+  "connections": {
+    "Triage Webhook": {
+      "main": [[{ "node": "Verify Webhook Secret", "type": "main", "index": 0 }]]
+    },
+    "Verify Webhook Secret": {
+      "main": [
+        [{ "node": "Normalize & Mask PII", "type": "main", "index": 0 }],
+        [{ "node": "Respond 401", "type": "main", "index": 0 }]
+      ]
+    },
+    "Normalize & Mask PII": {
+      "main": [[{ "node": "Idempotency Gate (Postgres)", "type": "main", "index": 0 }]]
+    },
+    "Idempotency Gate (Postgres)": {
+      "main": [[{ "node": "Is New Event?", "type": "main", "index": 0 }]]
+    },
+    "Is New Event?": {
+      "main": [
+        [{ "node": "Embed Masked Query", "type": "main", "index": 0 }],
+        [{ "node": "Respond Duplicate", "type": "main", "index": 0 }]
+      ]
+    },
+    "Embed Masked Query": {
+      "main": [[{ "node": "Qdrant Semantic Search", "type": "main", "index": 0 }]]
+    },
+    "Qdrant Semantic Search": {
+      "main": [[{ "node": "Build RAG Prompt", "type": "main", "index": 0 }]]
+    },
+    "Build RAG Prompt": {
+      "main": [[{ "node": "LLM Primary Triage", "type": "main", "index": 0 }]]
+    },
+    "LLM Primary Triage": {
+      "main": [[{ "node": "Validate JSON Schema", "type": "main", "index": 0 }]]
+    },
+    "Validate JSON Schema": {
+      "main": [[{ "node": "JSON Valid?", "type": "main", "index": 0 }]]
+    },
+    "JSON Valid?": {
+      "main": [
+        [{ "node": "Apply Policy Guardrails", "type": "main", "index": 0 }],
+        [{ "node": "LLM Fallback Repair", "type": "main", "index": 0 }]
+      ]
+    },
+    "LLM Fallback Repair": {
+      "main": [[{ "node": "Parse Repaired JSON", "type": "main", "index": 0 }]]
+    },
+    "Parse Repaired JSON": {
+      "main": [[{ "node": "Apply Policy Guardrails", "type": "main", "index": 0 }]]
+    },
+    "Apply Policy Guardrails": {
+      "main": [[{ "node": "Route By Decision", "type": "main", "index": 0 }]]
+    },
+    "Route By Decision": {
+      "main": [
+        [{ "node": "Action: Auto Resolve", "type": "main", "index": 0 }],
+        [{ "node": "Action: Queue HITL Review", "type": "main", "index": 0 }],
+        [{ "node": "Action: Escalate L2 & InfoSec", "type": "main", "index": 0 }]
+      ]
+    },
+    "Action: Auto Resolve": {
+      "main": [[{ "node": "Write Audit & Cost Ledger", "type": "main", "index": 0 }]]
+    },
+    "Action: Queue HITL Review": {
+      "main": [[{ "node": "Write Audit & Cost Ledger", "type": "main", "index": 0 }]]
+    },
+    "Action: Escalate L2 & InfoSec": {
+      "main": [[{ "node": "Write Audit & Cost Ledger", "type": "main", "index": 0 }]]
+    },
+    "Write Audit & Cost Ledger": {
+      "main": [[{ "node": "Respond Triage Result", "type": "main", "index": 0 }]]
+    }
+  }
+}

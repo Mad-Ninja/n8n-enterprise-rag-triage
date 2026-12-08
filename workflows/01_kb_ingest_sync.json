@@ -1,0 +1,295 @@
+{
+  "id": "wf-kb-ingest-sync",
+  "name": "01 - KB Incremental Hash-Sync to Qdrant",
+  "active": true,
+  "settings": {
+    "executionOrder": "v1",
+    "errorWorkflow": "wf-error-dlq-handler"
+  },
+  "nodes": [
+    {
+      "id": "ing-wh-1",
+      "name": "Ingest Webhook",
+      "type": "n8n-nodes-base.webhook",
+      "typeVersion": 2,
+      "webhookId": "wh-kb-ingest-01",
+      "position": [180, 300],
+      "parameters": {
+        "path": "kb-ingest",
+        "httpMethod": "POST",
+        "responseMode": "responseNode",
+        "options": {}
+      }
+    },
+    {
+      "id": "ing-auth-2",
+      "name": "Verify Secret",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2.2,
+      "position": [400, 300],
+      "parameters": {
+        "conditions": {
+          "options": {
+            "caseSensitive": true,
+            "leftValue": "",
+            "typeValidation": "strict"
+          },
+          "conditions": [
+            {
+              "id": "cond-ing-secret",
+              "leftValue": "={{ $json.headers['x-webhook-secret'] || '' }}",
+              "rightValue": "={{ $env.WEBHOOK_SECRET }}",
+              "operator": {
+                "type": "string",
+                "operation": "equals"
+              }
+            }
+          ],
+          "combinator": "and"
+        }
+      }
+    },
+    {
+      "id": "ing-unauth-3",
+      "name": "Respond 401",
+      "type": "n8n-nodes-base.respondToWebhook",
+      "typeVersion": 1.1,
+      "position": [640, 480],
+      "parameters": {
+        "respondWith": "json",
+        "responseBody": "={\"status\":\"error\",\"message\":\"Unauthorized\"}",
+        "options": {
+          "responseCode": 401
+        }
+      }
+    },
+    {
+      "id": "ing-qdrant-col-4",
+      "name": "Ensure Qdrant Collection",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "onError": "continueRegularOutput",
+      "position": [640, 260],
+      "parameters": {
+        "method": "PUT",
+        "url": "={{ $env.QDRANT_URL + '/collections/' + $env.QDRANT_COLLECTION }}",
+        "sendBody": true,
+        "specifyBody": "json",
+        "jsonBody": "={{ JSON.stringify({ vectors: { size: Number($env.EMBEDDING_DIM || 1536), distance: 'Cosine' } }) }}"
+      }
+    },
+    {
+      "id": "ing-pg-hashes-5",
+      "name": "Fetch Existing Hashes",
+      "type": "n8n-nodes-base.postgres",
+      "typeVersion": 2.5,
+      "alwaysOutputData": true,
+      "position": [880, 260],
+      "credentials": {
+        "postgres": {
+          "id": "pg-automation-cred",
+          "name": "Postgres Automation DB"
+        }
+      },
+      "parameters": {
+        "operation": "executeQuery",
+        "query": "SELECT point_id::text AS point_id, content_hash FROM automation.kb_chunks;",
+        "options": {}
+      }
+    },
+    {
+      "id": "ing-chunk-diff-6",
+      "name": "Load Chunk & Diff Hashes",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [1120, 260],
+      "parameters": {
+        "mode": "runOnceForAllItems",
+        "jsCode": "const fs = require('fs');\nconst path = require('path');\nconst crypto = require('crypto');\n\nconst existingMap = new Map();\nfor (const item of $input.all()) {\n  if (item.json && item.json.point_id) {\n    existingMap.set(item.json.point_id, item.json.content_hash);\n  }\n}\n\nfunction deterministicUuid(seed) {\n  const h = crypto.createHash('sha256').update(seed).digest('hex');\n  return `${h.slice(0,8)}-${h.slice(8,12)}-4${h.slice(13,16)}-a${h.slice(17,20)}-${h.slice(20,32)}`;\n}\n\nconst kbDir = '/data/kb';\nconst files = fs.readdirSync(kbDir).filter(f => f.endsWith('.md')).sort();\nconst changed = [];\nlet totalChunks = 0;\nlet skippedChunks = 0;\n\nfor (const file of files) {\n  const raw = fs.readFileSync(path.join(kbDir, file), 'utf8');\n  const meta = { doc_id: file.replace(/\\.md$/, ''), category: 'general', access_level: 'internal' };\n  let body = raw;\n  const fm = raw.match(/^---\\r?\\n([\\s\\S]*?)\\r?\\n---\\r?\\n([\\s\\S]*)$/);\n  if (fm) {\n    for (const line of fm[1].split(/\\r?\\n/)) {\n      const idx = line.indexOf(':');\n      if (idx > 0) {\n        meta[line.slice(0, idx).trim()] = line.slice(idx + 1).trim();\n      }\n    }\n    body = fm[2].trim();\n  }\n\n  // Split by markdown sections, then cap at ~750 chars with 120 char overlap\n  const paragraphs = body.split(/\\n\\n+/).map(p => p.trim()).filter(Boolean);\n  const chunks = [];\n  let buf = '';\n  for (const p of paragraphs) {\n    if (buf && (buf.length + p.length + 2) > 750) {\n      chunks.push(buf);\n      buf = buf.slice(-120) + '\\n\\n' + p;\n    } else {\n      buf = buf ? (buf + '\\n\\n' + p) : p;\n    }\n  }\n  if (buf) chunks.push(buf);\n\n  chunks.forEach((text, idx) => {\n    totalChunks += 1;\n    const point_id = deterministicUuid(`${meta.doc_id}:${idx}`);\n    const content_hash = crypto.createHash('sha256').update(text).digest('hex');\n    if (existingMap.get(point_id) === content_hash) {\n      skippedChunks += 1;\n      return;\n    }\n    changed.push({\n      json: {\n        point_id,\n        doc_id: meta.doc_id,\n        chunk_index: idx,\n        category: meta.category,\n        access_level: meta.access_level,\n        content_hash,\n        char_count: text.length,\n        text,\n        total_chunks: totalChunks,\n        skipped_chunks: skippedChunks\n      }\n    });\n  });\n}\n\nif (changed.length === 0) {\n  return [{ json: { has_changes: false, total_chunks: totalChunks, skipped_chunks: skippedChunks, updated_chunks: 0 } }];\n}\n\nreturn changed.map(c => ({ json: { ...c.json, has_changes: true, total_chunks: totalChunks, skipped_chunks: skippedChunks, updated_chunks: changed.length } }));"
+      }
+    },
+    {
+      "id": "ing-if-chg-7",
+      "name": "Has Changed Chunks?",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2.2,
+      "position": [1360, 260],
+      "parameters": {
+        "conditions": {
+          "options": {
+            "caseSensitive": true,
+            "leftValue": "",
+            "typeValidation": "strict"
+          },
+          "conditions": [
+            {
+              "id": "cond-has-changes",
+              "leftValue": "={{ $json.has_changes }}",
+              "rightValue": true,
+              "operator": {
+                "type": "boolean",
+                "operation": "equals"
+              }
+            }
+          ],
+          "combinator": "and"
+        }
+      }
+    },
+    {
+      "id": "ing-noop-8",
+      "name": "Respond Up To Date",
+      "type": "n8n-nodes-base.respondToWebhook",
+      "typeVersion": 1.1,
+      "position": [1620, 440],
+      "parameters": {
+        "respondWith": "json",
+        "responseBody": "={{ JSON.stringify({ status: 'ok', mode: 'incremental_noop', total_chunks: $json.total_chunks, skipped_chunks: $json.skipped_chunks, updated_chunks: 0 }) }}",
+        "options": {
+          "responseCode": 200
+        }
+      }
+    },
+    {
+      "id": "ing-loop-9",
+      "name": "Loop Over Chunks",
+      "type": "n8n-nodes-base.splitInBatches",
+      "typeVersion": 3,
+      "position": [1620, 200],
+      "parameters": {
+        "batchSize": 1,
+        "options": {}
+      }
+    },
+    {
+      "id": "ing-embed-10",
+      "name": "Generate Chunk Embedding",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [1880, 280],
+      "retryOnFail": true,
+      "maxTries": 3,
+      "waitBetweenTries": 1000,
+      "parameters": {
+        "method": "POST",
+        "url": "={{ $env.LLM_BASE_URL + '/embeddings' }}",
+        "sendHeaders": true,
+        "headerParameters": {
+          "parameters": [
+            { "name": "Authorization", "value": "={{ 'Bearer ' + $env.LLM_API_KEY }}" },
+            { "name": "Content-Type", "value": "application/json" }
+          ]
+        },
+        "sendBody": true,
+        "specifyBody": "json",
+        "jsonBody": "={{ JSON.stringify({ model: $env.EMBEDDING_MODEL, input: $json.text }) }}"
+      }
+    },
+    {
+      "id": "ing-upsert-11",
+      "name": "Upsert Qdrant Point",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [2120, 280],
+      "retryOnFail": true,
+      "maxTries": 3,
+      "waitBetweenTries": 1000,
+      "parameters": {
+        "method": "PUT",
+        "url": "={{ $env.QDRANT_URL + '/collections/' + $env.QDRANT_COLLECTION + '/points?wait=true' }}",
+        "sendBody": true,
+        "specifyBody": "json",
+        "jsonBody": "={{ JSON.stringify({ points: [{ id: $('Loop Over Chunks').item.json.point_id, vector: $json.data[0].embedding, payload: { doc_id: $('Loop Over Chunks').item.json.doc_id, chunk_index: $('Loop Over Chunks').item.json.chunk_index, category: $('Loop Over Chunks').item.json.category, access_level: $('Loop Over Chunks').item.json.access_level, content_hash: $('Loop Over Chunks').item.json.content_hash, text: $('Loop Over Chunks').item.json.text } }] }) }}"
+      }
+    },
+    {
+      "id": "ing-pg-save-12",
+      "name": "Record Chunk Hash",
+      "type": "n8n-nodes-base.postgres",
+      "typeVersion": 2.5,
+      "position": [2360, 280],
+      "credentials": {
+        "postgres": {
+          "id": "pg-automation-cred",
+          "name": "Postgres Automation DB"
+        }
+      },
+      "parameters": {
+        "operation": "executeQuery",
+        "query": "INSERT INTO automation.kb_chunks (point_id, doc_id, chunk_index, category, access_level, content_hash, char_count, updated_at)\nVALUES ($1::uuid, $2, $3, $4, $5, $6, $7, NOW())\nON CONFLICT (point_id) DO UPDATE\nSET content_hash = EXCLUDED.content_hash,\n    char_count = EXCLUDED.char_count,\n    updated_at = NOW();",
+        "options": {
+          "queryReplacement": "={{ [$('Loop Over Chunks').item.json.point_id, $('Loop Over Chunks').item.json.doc_id, $('Loop Over Chunks').item.json.chunk_index, $('Loop Over Chunks').item.json.category, $('Loop Over Chunks').item.json.access_level, $('Loop Over Chunks').item.json.content_hash, $('Loop Over Chunks').item.json.char_count] }}"
+        }
+      }
+    },
+    {
+      "id": "ing-sum-13",
+      "name": "Build Ingest Summary",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [1880, 100],
+      "parameters": {
+        "mode": "runOnceForAllItems",
+        "jsCode": "const first = $('Load Chunk & Diff Hashes').first().json;\nreturn [{ json: { status: 'ok', mode: 'incremental_upsert', total_chunks: first.total_chunks, skipped_chunks: first.skipped_chunks, updated_chunks: first.updated_chunks } }];"
+      }
+    },
+    {
+      "id": "ing-resp-14",
+      "name": "Respond Ingest Summary",
+      "type": "n8n-nodes-base.respondToWebhook",
+      "typeVersion": 1.1,
+      "position": [2120, 100],
+      "parameters": {
+        "respondWith": "json",
+        "responseBody": "={{ JSON.stringify($json) }}",
+        "options": {
+          "responseCode": 200
+        }
+      }
+    }
+  ],
+  "connections": {
+    "Ingest Webhook": {
+      "main": [[{ "node": "Verify Secret", "type": "main", "index": 0 }]]
+    },
+    "Verify Secret": {
+      "main": [
+        [{ "node": "Ensure Qdrant Collection", "type": "main", "index": 0 }],
+        [{ "node": "Respond 401", "type": "main", "index": 0 }]
+      ]
+    },
+    "Ensure Qdrant Collection": {
+      "main": [[{ "node": "Fetch Existing Hashes", "type": "main", "index": 0 }]]
+    },
+    "Fetch Existing Hashes": {
+      "main": [[{ "node": "Load Chunk & Diff Hashes", "type": "main", "index": 0 }]]
+    },
+    "Load Chunk & Diff Hashes": {
+      "main": [[{ "node": "Has Changed Chunks?", "type": "main", "index": 0 }]]
+    },
+    "Has Changed Chunks?": {
+      "main": [
+        [{ "node": "Loop Over Chunks", "type": "main", "index": 0 }],
+        [{ "node": "Respond Up To Date", "type": "main", "index": 0 }]
+      ]
+    },
+    "Loop Over Chunks": {
+      "main": [
+        [{ "node": "Build Ingest Summary", "type": "main", "index": 0 }],
+        [{ "node": "Generate Chunk Embedding", "type": "main", "index": 0 }]
+      ]
+    },
+    "Generate Chunk Embedding": {
+      "main": [[{ "node": "Upsert Qdrant Point", "type": "main", "index": 0 }]]
+    },
+    "Upsert Qdrant Point": {
+      "main": [[{ "node": "Record Chunk Hash", "type": "main", "index": 0 }]]
+    },
+    "Record Chunk Hash": {
+      "main": [[{ "node": "Loop Over Chunks", "type": "main", "index": 0 }]]
+    },
+    "Build Ingest Summary": {
+      "main": [[{ "node": "Respond Ingest Summary", "type": "main", "index": 0 }]]
+    }
+  }
+}
