@@ -2,6 +2,8 @@
 
 Production-oriented self-hosted **n8n** stand demonstrating enterprise AI workflow orchestration on a realistic banking **Corporate Data Management (DWH / Data Governance)** use case.
 
+![Main Triage Workflow in n8n](docs/workflow-triage.jpg)
+
 ## Architecture
 
 ```mermaid
