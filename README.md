@@ -2,6 +2,8 @@
 
 Production-oriented self-hosted **n8n** stand demonstrating enterprise AI workflow orchestration on a realistic banking **Corporate Data Management (DWH / Data Governance)** use case.
 
+> **Clean-room reference architecture:** an open-source implementation of the production self-hosted `n8n + Qdrant` ticket triage patterns built on synthetic DWH/Data Governance policies (no proprietary code or client data).
+
 ![Main Triage Workflow in n8n](docs/workflow-triage.jpg)
 
 ## Architecture
